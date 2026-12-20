@@ -289,7 +289,7 @@ class NgramSource:
         self.shard_keys = [f"{prefix}.shard_{s}.weight" for s in range(num_shards)] if self.sharded else [f"{prefix}.weight"]
         self.shard_files = [file_map[k] for k in self.shard_keys]
         self.row_filter = row_filter
-        self._local = threading.local()
+        self._layout_cache = None
 
         from safetensors import safe_open
         with safe_open(self.shard_files[0], framework = "pt") as f:
@@ -315,23 +315,47 @@ class NgramSource:
             self.layer_multipliers = load_aux(".layer_multipliers")
         self.num_heads = self.head_offsets.shape[0]
 
-    def _handles(self):
-        # safetensors handles are opened once per thread
-        h = getattr(self._local, "handles", None)
-        if h is None:
-            from safetensors import safe_open
-            h = [safe_open(f, framework = "pt") for f in self.shard_files]
-            self._local.handles = h
-        return h
+    _ST_DTYPES = {
+        "BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32,
+        "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2,
+    }
+
+    def _layout(self):
+        """(file, byte offset of row 0, dtype, bytes per row) per shard, from the safetensors headers.
+        Shapes are checked here, so a shard that does not match shard 0 fails with a message."""
+        lay = self._layout_cache
+        if lay is None:
+            lay, headers = [], {}
+            for key, path in zip(self.shard_keys, self.shard_files):
+                if path not in headers:
+                    with open(path, "rb") as f:
+                        hlen = struct.unpack("<Q", f.read(8))[0]
+                        headers[path] = (hlen, json.loads(f.read(hlen)))
+                hlen, header = headers[path]
+                info = header[key]
+                assert info["shape"] == [self.rows_per_shard, self.row_dim], \
+                    f"{key}: shape {info['shape']}, expected [{self.rows_per_shard}, {self.row_dim}]"
+                dtype = self._ST_DTYPES[info["dtype"]]
+                lay.append((path, 8 + hlen + info["data_offsets"][0], dtype, self.row_dim * dtype.itemsize))
+            self._layout_cache = lay
+        return lay
 
     def read_rows(self, start: int, end: int) -> torch.Tensor:
-        """Contiguous global row range, may span shard boundaries."""
+        """Contiguous global row range, may span shard boundaries. Plain positioned reads instead of
+        safetensors' memory map, so a bad read raises instead of crashing the process."""
         parts = []
-        handles = self._handles()
+        lay = self._layout()
         while start < end:
             s, lo = divmod(start, self.rows_per_shard)
+            assert s < len(lay), f"row {start} is past the end of the table ({self.num_rows} rows)"
             hi = min(self.rows_per_shard, lo + (end - start))
-            parts.append(handles[s].get_slice(self.shard_keys[s])[lo:hi])
+            path, base, dtype, row_bytes = lay[s]
+            n = (hi - lo) * row_bytes
+            with open(path, "rb") as f:
+                f.seek(base + lo * row_bytes)
+                raw = f.read(n)
+            assert len(raw) == n, f"short read in {path}: {len(raw)} of {n} bytes at row {lo} of {self.shard_keys[s]}"
+            parts.append(torch.frombuffer(bytearray(raw), dtype = dtype).view(hi - lo, self.row_dim))
             start += hi - lo
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
